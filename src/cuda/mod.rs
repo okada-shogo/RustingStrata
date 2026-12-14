@@ -1811,6 +1811,16 @@ impl Backend for Gpu {
 
     fn beside_overlaps(&self) -> bool { true }
 
+    fn copy_side(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        struct Off<'a>(&'a AtomicUsize, usize);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) { self.0.store(self.1, Relaxed); }
+        }
+        let prev = self.nb.swap(BESIDE, Relaxed);
+        let _off = Off(&self.nb, prev);
+        f()
+    }
+
     fn batch_overlaps(&self) -> bool { true }
 
     fn beside_active(&self) -> bool { self.nb.load(Relaxed) != usize::MAX || self.in_copy.load(Relaxed) }

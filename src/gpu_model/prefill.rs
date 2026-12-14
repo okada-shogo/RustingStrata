@@ -35,8 +35,27 @@ const STAGE: usize = 16;
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
-/// Number of staging sections rotated by the copy and compute pipeline.
-const STAGE_GROUPS: usize = 3;
+/// Number of staging sections rotated by the copy and compute pipeline: `STRATA_STAGE_GROUPS`, 2..=8 (default 4).
+/// Each section holds STAGE experts' matrices, so every section over 3 costs one group of VRAM (~27 MB on Qwen4).
+/// Default 4 measured on the RTX 3070 (Qwen4-35B-A3B IQ3_XXS, 2300-token prefill): 2128 tok/s at 3 -> 2217 at 4;
+/// 5 and 6 were within noise of 4. On the 2070 SUPER alone (1.3 GB/s PCIe 2.0 x4 link) 4 lost 3%, so a slow-link
+/// card can set 3.
+static STAGE_GROUPS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_STAGE_GROUPS").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.clamp(2, 8)).unwrap_or(4)
+});
+
+/// Steps between a group's copy and the GEMMs that read it: `STRATA_STAGE_LEAD`, at most STAGE_GROUPS - 1 (default 2,
+/// the previous fixed pipeline). With more sections than lead + 1, a copy starts as soon as the section's previous
+/// reader is done instead of after the previous step: 6 sections with lead 2 give each copy four steps to hide behind.
+static STAGE_LEAD: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("STRATA_STAGE_LEAD").ok().and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2).clamp(1, *STAGE_GROUPS - 1)
+});
+
+/// Groups of the next layer's hottest cold experts staged behind the current layer (`plan_early`). Kept apart from
+/// STAGE_GROUPS: a slow link (1.3 GB/s) loses more by staging predicted experts the layer never routes to than the
+/// deeper ring gains, while the fast card wants the ring sections for its own misses.
+const EARLY_GROUPS: usize = 3;
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
@@ -170,7 +189,7 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { ne * chunk } else { 0 },
         ints: 4 * chunk * k,
         tiles: 2 * n_tiles,
-        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+        staging: if c.is_moe() { *STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
     }
 }
 
@@ -821,29 +840,40 @@ impl GpuModel<'_> {
             if cache.layer(il).is_none() { return Vec::new(); }
             let mut cold: Vec<_> = if predicted { cache.cold_experts(il) }
                 else { (0..c.n_expert).filter(|&e| cache.slot(il, e) < 0).collect() };
-            let window = (STAGE_GROUPS * STAGE) as f64 * utilization;
+            let window = (EARLY_GROUPS * STAGE) as f64 * utilization;
             let gpu_share = cold.len() - (cold.len() as f64 * frac).round() as usize;
             cold.truncate(gpu_share.min(window.round() as usize));
             cold.sort_unstable();
             cold
         };
-        let stage_early = |cache: &ExpertCache, il, experts: &[usize]| -> anyhow::Result<()> {
+        let gsec = *STAGE_GROUPS;
+        let glead = *STAGE_LEAD;
+        // Section marks: the side stream's copy into a section (`side_marks`) and the main stream's GEMMs reading it
+        // (`main_marks`). A copy waits for the section's previous reader, the GEMMs wait for their group's copy; a copy
+        // into a section still read by an earlier group is held by `side_waits`, so it can be issued steps early.
+        let mut side_marks: Vec<Option<usize>> = vec![None; gsec];
+        let mut main_marks: Vec<Option<usize>> = vec![None; gsec];
+        let stage_early = |cache: &ExpertCache, il, experts: &[usize], side_marks: &mut [Option<usize>], main_marks: &mut [Option<usize>]| -> anyhow::Result<()> {
             let Some(lx) = cache.layer(il).filter(|_| !experts.is_empty()) else { return Ok(()); };
-            g.copy_beside(&mut || {
-                for (j, grp) in experts.chunks(STAGE).enumerate() {
+            for (j, grp) in experts.chunks(STAGE).enumerate() {
+                let sec = j % gsec;
+                if let Some(m) = main_marks[sec].take() { g.side_waits(m)?; }
+                g.copy_side(&mut || {
                     for (name, mat) in MATS.iter().zip(&lx.mats) {
                         let w = model.w.layer(il, name)?;
                         let mut i = 0;
                         for run in grp.chunk_by(|a, b| *b == a + 1) {
                             let slice = &w.data[run[0] * mat.bytes..(run[0] + run.len()) * mat.bytes];
-                            g.htod(slice, &pf.staging, j * pf.staging.len() / STAGE_GROUPS + STAGE * mat.off + i * mat.bytes)?;
+                            g.htod(slice, &pf.staging, sec * pf.staging.len() / gsec + STAGE * mat.off + i * mat.bytes)?;
                             crate::weights::cold(slice);
                             i += run.len();
                         }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                })?;
+                side_marks[sec] = Some(g.side_mark()?);
+            }
+            Ok(())
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
@@ -855,11 +885,19 @@ impl GpuModel<'_> {
             };
             let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
+            // One barrier per layer bounds the section marks' lifetime (the mark ring holds the last 64 events): the
+            // side stream waits for the main stream entering the layer, after which every section read in the
+            // previous layer is done. Copies issued before it (the previous layer's early staging) are ahead of it.
+            if main_marks.iter().any(|m| m.is_some()) {
+                let m = g.main_mark()?;
+                g.side_waits(m)?;
+                main_marks.fill(None);
+            }
             let early = if let Some(experts) = ahead.take() {
                 experts
             } else if let Some(cache) = self.cache.as_ref().filter(|_| matches!(ly.ffn, Ffn::Moe { .. })) {
                 let experts = plan_early(cache, il, t, cpu_frac, early_utilization, false);
-                stage_early(cache, il, &experts)?;
+                stage_early(cache, il, &experts, &mut side_marks, &mut main_marks)?;
                 experts
             } else {
                 Vec::new()
@@ -1307,7 +1345,7 @@ impl GpuModel<'_> {
                     // each matrix in its own section (all gates, then ups, then downs), so experts with consecutive
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
-                    let half = |j: usize| j % STAGE_GROUPS * pf.staging.len() / STAGE_GROUPS;  // section j's offset
+                    let half = |j: usize| j % *STAGE_GROUPS * pf.staging.len() / *STAGE_GROUPS;  // section j's offset
                     let ne0 = early_runs.len();
                     let npin: Option<Vec<u64>> = if *ZERO_COPY {
                         MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
@@ -1346,9 +1384,9 @@ impl GpuModel<'_> {
                     let mut groups = vec![];
                     // Per step: its groups and the staged group it copies.
                     let mut steps = vec![];
-                    for s in 0..staged.len() + 2 {
+                    for s in 0..staged.len() + glead {
                         let g0 = groups.len();
-                        groups.extend(s.checked_sub(2).and_then(|j| staged.get(j)).cloned());
+                        groups.extend(s.checked_sub(glead).and_then(|j| staged.get(j)).cloned());
                         groups.extend(chunks.next());
                         steps.push((g0..groups.len(), (s < staged.len()).then_some(s)));
                     }
@@ -1386,10 +1424,9 @@ impl GpuModel<'_> {
                         Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), 0, at(l.hr), ne, r.block, t)?; at(l.hr) }
                         None => h,
                     };
-                    // Groups the layer start staged already (`early`): their copies are not repeated.
+                    // Groups the layer start staged already (`early`): their copies are not repeated; the GEMMs wait
+                    // for each early group's copy through the same section marks as the later groups.
                     let pre_staged = |j: usize| j < ne0;
-                    // The routed GEMMs below read the early groups: wait for their copies (long done behind the mixer).
-                    if !early.is_empty() { g.copy_join()?; }
                     let copy = |j: usize| -> anyhow::Result<()> {
                         if npin.is_some() { return Ok(()); }
                         let grp = &staged[j];
@@ -1422,21 +1459,36 @@ impl GpuModel<'_> {
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }
                         let mut gate_flags = MOE_GATE_X;
-                        for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
-                            g.beside(&mut || {
-                                if gu[0].1 > 0 {
-                                    g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
-                                    gate_flags |= SAME_X;
-                                    g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                        for (s, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
+                            // The section ring: group j is copied into section j % gsec at step j and read at step j + glead.
+                            // The copy waits only for the section's previous reader (group j - gsec), not for the step
+                            // before: more sections than glead + 1 leave the copy stream free to run ahead.
+                            if let Some(j) = *cp {
+                                if !pre_staged(j) {
+                                    let sec = j % gsec;
+                                    if let Some(m) = main_marks[sec].take() { g.side_waits(m)?; }
+                                    g.copy_side(&mut || copy(j))?;
+                                    side_marks[sec] = Some(g.side_mark()?);
                                 }
-                                for &((s0, n0), lo, hi) in downs {
-                                    let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
-                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
-                                    g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
-                                }
-                                if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }
-                                Ok(())
-                            })?;
+                            }
+                            if let Some(j) = s.checked_sub(glead) {
+                                let sec = j % gsec;
+                                if let Some(m) = side_marks[sec].take() { g.main_waits(m)?; }
+                            }
+                            if gu[0].1 > 0 {
+                                g.gemm_grouped(mg.ty, mg.rows, mg.cols, tp(gu[0].0), &tiles[2 * gu[0].0..2 * (gu[0].0 + gu[0].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, gate_flags)?;
+                                gate_flags |= SAME_X;
+                                g.gemm_grouped(mu.ty, mu.rows, mu.cols, tp(gu[1].0), &tiles[2 * gu[1].0..2 * (gu[1].0 + gu[1].1)], hx, ne, t, xrow_d, at(l.ge), c.n_ff_exp, 1 | gate_flags)?;
+                            }
+                            for &((s0, n0), lo, hi) in downs {
+                                let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
+                                if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
+                                g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
+                            }
+                            // The section is free once this step's GEMMs are done; the next copy into it waits there.
+                            if let Some(j) = s.checked_sub(glead) {
+                                main_marks[j % gsec] = Some(g.main_mark()?);
+                            }
                         }
                         g.beside_join()?;
                         let gpu_time = if let Some(timer) = timer.as_mut() {
@@ -1475,7 +1527,7 @@ impl GpuModel<'_> {
                         && MATS.iter().all(|name| model.w.layer(il + 1, name).is_ok_and(|w| g.host_is_pinned(w.data))) {
                         let frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
-                        stage_early(cache, il + 1, &experts)?;
+                        stage_early(cache, il + 1, &experts, &mut side_marks, &mut main_marks)?;
                         ahead = Some(experts);
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows

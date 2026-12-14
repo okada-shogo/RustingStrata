@@ -280,6 +280,10 @@ pub trait Backend: Send {
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of every `beside` so far.
     fn beside_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Queue the host copies of `f` on the side queue without ordering them after the ops queued before, and without
+    /// making the main stream wait (the caller orders with `side_mark`/`main_waits`/`side_waits`). Backends with one
+    /// queue copy in order with their kernels.
+    fn copy_side(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// The host copies of `f` on a stream of their own (CUDA), after the ops queued before and beside every op queued
     /// after, until `copy_join`. Unlike `beside`, the kernels `batch` puts on its second stream do not wait for them.
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
